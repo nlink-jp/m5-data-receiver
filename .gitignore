@@ -1,0 +1,20 @@
+# Downloaded data
+data/
+
+# Build artifacts
+dist/
+
+# Credentials
+.env
+
+# Claude Code
+.claude/
+
+# macOS
+.DS_Store
+
+# Editor
+.idea/
+.vscode/
+*.swp
+*.swo

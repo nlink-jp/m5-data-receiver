@@ -1,0 +1,175 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  m5-data-receiver — Serverless data receiver for m5-vehicle-logger.
+  Accepts JSON via HTTPS POST, validates API key, stores in S3.
+
+Parameters:
+  ApiKey:
+    Type: String
+    NoEcho: true
+    Description: API key for X-API-Key header authentication
+    MinLength: 8
+  BucketName:
+    Type: String
+    Default: ''
+    Description: S3 bucket name (leave empty for auto-generated name)
+  RetentionDays:
+    Type: Number
+    Default: 90
+    Description: Days to retain data in S3 before expiration
+    MinValue: 1
+
+Conditions:
+  HasBucketName: !Not [!Equals [!Ref BucketName, '']]
+
+Resources:
+  # ---------- S3 ----------
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !If [HasBucketName, !Ref BucketName, !Ref 'AWS::NoValue']
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldData
+            Status: Enabled
+            ExpirationInDays: !Ref RetentionDays
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ---------- IAM ----------
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: S3Write
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${DataBucket.Arn}/*'
+        - PolicyName: Logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt LogGroup.Arn
+
+  # ---------- CloudWatch ----------
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-receiver'
+      RetentionInDays: 14
+
+  # ---------- Lambda ----------
+  ReceiverFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-receiver'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 10
+      MemorySize: 128
+      LoggingConfig:
+        LogGroup: !Ref LogGroup
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref DataBucket
+          API_KEY: !Ref ApiKey
+      Code:
+        ZipFile: |
+          import json, os, uuid, boto3
+          from datetime import datetime, timezone
+
+          s3 = boto3.client('s3')
+          BUCKET = os.environ['BUCKET_NAME']
+          API_KEY = os.environ['API_KEY']
+
+          def handler(event, context):
+              headers = event.get('headers') or {}
+              if headers.get('x-api-key') != API_KEY:
+                  return {'statusCode': 401, 'body': '{"error":"unauthorized"}'}
+              body = event.get('body', '')
+              if event.get('isBase64Encoded'):
+                  import base64
+                  body = base64.b64decode(body).decode()
+              try:
+                  data = json.loads(body)
+              except Exception:
+                  return {'statusCode': 400, 'body': '{"error":"invalid json"}'}
+              now = datetime.now(timezone.utc)
+              uid = uuid.uuid4().hex[:8]
+              key = f"data/{now:%Y/%m/%d/%H}/{now:%Y%m%dT%H%M%SZ}-{uid}.json"
+              s3.put_object(
+                  Bucket=BUCKET, Key=key,
+                  Body=json.dumps(data, ensure_ascii=False),
+                  ContentType='application/json')
+              return {'statusCode': 200, 'body': json.dumps({"key": key})}
+
+  # ---------- API Gateway (HTTP API) ----------
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${AWS::StackName}-api'
+      ProtocolType: HTTP
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ReceiverFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  ApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /data
+      Target: !Sub 'integrations/${ApiIntegration}'
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+
+  LambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ReceiverFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*'
+
+Outputs:
+  ApiEndpoint:
+    Description: Base URL of the HTTP API
+    Value: !GetAtt HttpApi.ApiEndpoint
+  BucketName:
+    Description: S3 bucket storing vehicle data
+    Value: !Ref DataBucket
+  DataEndpoint:
+    Description: Full POST endpoint for M5Stack config
+    Value: !Sub '${HttpApi.ApiEndpoint}/data'
